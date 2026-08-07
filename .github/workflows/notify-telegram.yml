@@ -1,0 +1,231 @@
+name: Notify Telegram
+
+on:
+  workflow_call:
+    inputs:
+      project_name:
+        description: Nome do projeto como o cliente conhece (pt-BR)
+        required: true
+        type: string
+      kind:
+        description: desktop | extension | web | infra
+        required: false
+        type: string
+        default: web
+      artifact_name:
+        description: Nome do artifact do mesmo run que contem o arquivo a anexar
+        required: false
+        type: string
+        default: ''
+      artifact_glob:
+        description: Glob do arquivo a anexar dentro do artifact baixado
+        required: false
+        type: string
+        default: '*'
+      link:
+        description: URL publica do projeto (site, loja, release)
+        required: false
+        type: string
+        default: ''
+      max_attach_mb:
+        description: Tamanho maximo de anexo aceito pela Bot API
+        required: false
+        type: number
+        default: 48
+      dry_run:
+        description: Monta a mensagem e imprime no log sem enviar
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      TELEGRAM_BOT_TOKEN:
+        required: true
+      TELEGRAM_CHAT_ID:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check skip marker
+        id: guard
+        env:
+          HEAD_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          if printf '%s' "${HEAD_MSG:-}" | grep -qiF '[skip notify]'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download artifact
+        if: steps.guard.outputs.skip == 'false' && inputs.artifact_name != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: .notify-artifact
+
+      - name: Build message
+        if: steps.guard.outputs.skip == 'false'
+        id: msg
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+          KIND: ${{ inputs.kind }}
+          ARTIFACT_GLOB: ${{ inputs.artifact_glob }}
+          LINK: ${{ inputs.link }}
+          MAX_ATTACH_MB: ${{ inputs.max_attach_mb }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+          SHA="$GITHUB_SHA"
+          ZERO=0000000000000000000000000000000000000000
+
+          range=""
+          if [ -n "${EVENT_BEFORE:-}" ] && [ "${EVENT_BEFORE}" != "$ZERO" ] \
+             && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+            range="${EVENT_BEFORE}..${SHA}"
+          else
+            last_tag="$(git describe --tags --abbrev=0 "${SHA}^" 2>/dev/null || true)"
+            if [ -n "$last_tag" ]; then
+              range="${last_tag}..${SHA}"
+            fi
+          fi
+
+          if [ -n "$range" ]; then
+            raw="$(git log --no-merges --pretty=format:'%s' "$range" 2>/dev/null || true)"
+          else
+            raw=""
+          fi
+          if [ -z "$raw" ]; then
+            raw="$(git log --no-merges -n 20 --pretty=format:'%s' "$SHA")"
+          fi
+
+          tag="$(git tag --points-at "$SHA" | head -n 1 || true)"
+          version="${tag:-$(git rev-parse --short "$SHA")}"
+          when="$(TZ=America/Sao_Paulo date '+%d/%m/%Y %H:%M')"
+
+          case "$KIND" in
+            desktop)   title="🚀 <b>$(printf '%s' "$PROJECT_NAME" | esc)</b> — nova versão do programa" ;;
+            extension) title="🧩 <b>$(printf '%s' "$PROJECT_NAME" | esc)</b> — nova versão da extensão" ;;
+            infra)     title="🛠️ <b>$(printf '%s' "$PROJECT_NAME" | esc)</b> — infraestrutura atualizada" ;;
+            *)         title="🌐 <b>$(printf '%s' "$PROJECT_NAME" | esc)</b> — atualização publicada" ;;
+          esac
+
+          {
+            printf '%s\n' "$title"
+            printf 'Versão: <code>%s</code>\n' "$(printf '%s' "$version" | esc)"
+            printf '%s\n' "$when"
+          } > msg.txt
+
+          if [ "$KIND" != "infra" ]; then
+            total="$(printf '%s\n' "$raw" | awk 'NF && !seen[$0]++ { n++ } END { print n+0 }')"
+            printf '\n<b>O que mudou:</b>\n' >> msg.txt
+            printf '%s\n' "$raw" | awk 'NF && !seen[$0]++ { if (++n <= 25) print }' | esc \
+              | sed 's/^/• /' >> msg.txt
+            if [ "${total:-0}" -gt 25 ]; then
+              printf '• … e mais %s alterações\n' "$((total - 25))" >> msg.txt
+            fi
+          fi
+
+          attach=""
+          if [ -d .notify-artifact ]; then
+            attach="$(find .notify-artifact -type f -name "$ARTIFACT_GLOB" -print 2>/dev/null | head -n 1 || true)"
+          fi
+
+          limit=$(( MAX_ATTACH_MB * 1024 * 1024 ))
+          if [ -n "$attach" ]; then
+            size="$(stat -c%s "$attach")"
+            if [ "$size" -gt "$limit" ]; then
+              echo "Artefato $attach tem $size bytes, acima do limite $limit. Enviando link."
+              attach=""
+            fi
+          fi
+
+          if [ -n "$attach" ]; then
+            printf '\n⬇️ Programa em anexo.\n' >> msg.txt
+          else
+            url="${LINK:-$RUN_URL}"
+            printf '\n🔗 <a href="%s">Baixar / abrir</a>\n' "$(printf '%s' "$url" | esc)" >> msg.txt
+          fi
+
+          {
+            echo "attach=$attach"
+            echo "len=$(wc -c < msg.txt | tr -d ' ')"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "----- mensagem montada -----"
+          cat msg.txt
+
+      - name: Send to Telegram
+        if: steps.guard.outputs.skip == 'false'
+        env:
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ATTACH: ${{ steps.msg.outputs.attach }}
+          MSG_LEN: ${{ steps.msg.outputs.len }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "DRY_RUN ativo, nada enviado."
+            exit 0
+          fi
+
+          API="https://api.telegram.org/bot${TOKEN}"
+
+          call() {
+            method="$1"; shift
+            attempt=1
+            while [ "$attempt" -le 3 ]; do
+              out="$(curl -sS -X POST "${API}/${method}" "$@")"
+              if printf '%s' "$out" | jq -e '.ok' >/dev/null 2>&1; then
+                return 0
+              fi
+              code="$(printf '%s' "$out" | jq -r '.error_code // empty')"
+              if [ "$code" = "429" ]; then
+                wait="$(printf '%s' "$out" | jq -r '.parameters.retry_after // 5')"
+                echo "429 recebido, aguardando ${wait}s"
+                sleep "$wait"
+              else
+                echo "Falha em ${method}: $out" >&2
+                return 1
+              fi
+              attempt=$((attempt + 1))
+            done
+            echo "Esgotadas as tentativas em ${method}" >&2
+            return 1
+          }
+
+          if [ -n "${ATTACH:-}" ] && [ "$MSG_LEN" -le 1024 ]; then
+            call sendDocument \
+              -F "chat_id=${CHAT_ID}" \
+              -F "parse_mode=HTML" \
+              -F "caption=<msg.txt" \
+              -F "document=@${ATTACH}"
+          else
+            call sendMessage \
+              --data-urlencode "chat_id=${CHAT_ID}" \
+              --data-urlencode "parse_mode=HTML" \
+              --data-urlencode "disable_web_page_preview=true" \
+              --data-urlencode "text@msg.txt"
+            if [ -n "${ATTACH:-}" ]; then
+              call sendDocument \
+                -F "chat_id=${CHAT_ID}" \
+                -F "document=@${ATTACH}"
+            fi
+          fi
